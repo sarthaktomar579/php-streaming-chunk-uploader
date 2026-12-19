@@ -20,9 +20,11 @@ spl_autoload_register(static function (string $class): void {
     }
 });
 
-header('Access-Control-Allow-Origin: *');
+$allowedOrigin = getenv('ALLOWED_ORIGIN') ?: '*';
+header('Access-Control-Allow-Origin: ' . $allowedOrigin);
 header('Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS');
-header('Access-Control-Allow-Headers: Content-Type, X-Simulate-Failure-Rate, Content-Length');
+header('Access-Control-Allow-Headers: Content-Type, X-Simulate-Failure-Rate, X-Chunk-Sha256, Content-Length');
+header('Access-Control-Expose-Headers: Retry-After, X-PHP-Peak-Memory');
 header('Content-Type: application/json; charset=utf-8');
 
 if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
@@ -32,6 +34,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
 
 function sendJson(int $statusCode, array $payload): never
 {
+    header('X-PHP-Peak-Memory: ' . memory_get_peak_usage(true));
     http_response_code($statusCode);
     echo json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
     exit;
@@ -91,7 +94,8 @@ try {
     ) {
         $simHeader = $_SERVER['HTTP_X_SIMULATE_FAILURE_RATE'] ?? $_GET['simulate_failure'] ?? null;
         $simulateRate = $simHeader !== null && $simHeader !== '' ? (float)$simHeader : null;
-        sendJson(200, UploadService::receiveChunk($m[1], (int)$m[2], $simulateRate));
+        $chunkSha256 = $_SERVER['HTTP_X_CHUNK_SHA256'] ?? null;
+        sendJson(200, UploadService::receiveChunk($m[1], (int)$m[2], $simulateRate, $chunkSha256));
     }
 
     if ($method === 'POST' && preg_match('#^/api/uploads/([a-fA-F0-9]{64})/finalize$#', $path, $m)) {
@@ -108,6 +112,9 @@ try {
         'retryable' => false,
     ]);
 } catch (HttpException $e) {
+    if ($e->statusCode === 503) {
+        header('Retry-After: 1');
+    }
     sendJson($e->statusCode, [
         'error' => $e->getMessage(),
         'code' => $e->errorCode,

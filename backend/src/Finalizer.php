@@ -163,8 +163,9 @@ final class Finalizer
 
     /**
      * Read only the ZIP central directory using ZipArchive without extracting contents to disk.
+     * Aggregates top-level entries with uncompressed/compressed byte totals from statIndex().
      *
-     * @return array{top_level: string[], total_entries: int}
+     * @return array{top_level: array<int, array{name: string, isDir: bool, size: int, compressedSize: int, itemCount: int}>, total_entries: int}
      */
     private static function peekZipTopLevel(string $filePath): array
     {
@@ -177,31 +178,62 @@ final class Finalizer
 
         try {
             $totalEntries = $zip->numFiles;
+            /** @var array<string, array{name: string, isDir: bool, size: int, compressedSize: int, itemCount: int}> $topLevel */
             $topLevel = [];
 
             for ($i = 0; $i < $totalEntries; $i++) {
-                $name = $zip->getNameIndex($i);
-                if ($name === false) {
+                $stat = $zip->statIndex($i);
+                $rawName = $stat !== false ? (string)($stat['name'] ?? '') : (string)$zip->getNameIndex($i);
+                if ($rawName === '') {
                     continue;
                 }
 
-                $normalized = ltrim(str_replace('\\', '/', $name), '/');
+                $normalized = ltrim(str_replace('\\', '/', $rawName), '/');
                 if ($normalized === '') {
                     continue;
                 }
 
                 $slashPos = strpos($normalized, '/');
-                $entry = $slashPos === false
-                    ? $normalized
-                    : substr($normalized, 0, $slashPos + 1);
+                $isDir = $slashPos !== false;
+                $entryName = $isDir
+                    ? substr($normalized, 0, $slashPos + 1)
+                    : $normalized;
 
-                if ($entry !== '' && !isset($topLevel[$entry])) {
-                    $topLevel[$entry] = true;
+                if ($entryName === '' || $entryName === '/') {
+                    continue;
+                }
+
+                if (!isset($topLevel[$entryName])) {
+                    $topLevel[$entryName] = [
+                        'name' => $entryName,
+                        'isDir' => $isDir,
+                        'size' => 0,
+                        'compressedSize' => 0,
+                        'itemCount' => 0,
+                    ];
+                }
+
+                $entrySize = $stat !== false ? (int)($stat['size'] ?? 0) : 0;
+                $entryCompressed = $stat !== false ? (int)($stat['comp_size'] ?? 0) : 0;
+                $isDirectoryMarker = str_ends_with($normalized, '/');
+
+                $topLevel[$entryName]['size'] += $entrySize;
+                $topLevel[$entryName]['compressedSize'] += $entryCompressed;
+                if (!$isDirectoryMarker) {
+                    $topLevel[$entryName]['itemCount']++;
                 }
             }
 
+            $entries = array_values($topLevel);
+            usort($entries, static function (array $a, array $b): int {
+                if ($a['isDir'] !== $b['isDir']) {
+                    return $a['isDir'] ? -1 : 1;
+                }
+                return strcasecmp($a['name'], $b['name']);
+            });
+
             return [
-                'top_level' => array_slice(array_keys($topLevel), 0, 500),
+                'top_level' => array_slice($entries, 0, 500),
                 'total_entries' => $totalEntries,
             ];
         } finally {

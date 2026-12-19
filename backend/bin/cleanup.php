@@ -19,9 +19,13 @@ spl_autoload_register(static function (string $class): void {
 });
 
 $ttlHours = Config::cleanupTtlHours();
+$dryRun = false;
+
 foreach ($argv ?? [] as $arg) {
     if (str_starts_with($arg, '--hours=')) {
         $ttlHours = max(1, (int)substr($arg, 8));
+    } elseif ($arg === '--dry-run') {
+        $dryRun = true;
     }
 }
 
@@ -31,7 +35,7 @@ StorageManager::ensureDirectories();
 $stmt = $pdo->prepare(
     "SELECT id
      FROM uploads
-     WHERE status IN ('UPLOADING', 'FAILED')
+     WHERE status IN ('UPLOADING', 'FAILED', 'PROCESSING')
        AND updated_at < DATE_SUB(NOW(), INTERVAL ? HOUR)"
 );
 $stmt->bindValue(1, $ttlHours, PDO::PARAM_INT);
@@ -41,16 +45,20 @@ $staleIds = $stmt->fetchAll(PDO::FETCH_COLUMN);
 $deletedRecords = 0;
 
 foreach ($staleIds as $uploadId) {
-    StorageManager::deleteUploadFiles((string)$uploadId);
-    $del = $pdo->prepare('DELETE FROM uploads WHERE id = ?');
-    $del->execute([$uploadId]);
+    $id = (string)$uploadId;
+    if (!$dryRun) {
+        StorageManager::deleteUploadFiles($id);
+        $del = $pdo->prepare('DELETE FROM uploads WHERE id = ?');
+        $del->execute([$id]);
+    }
     $deletedRecords++;
 }
 
-// Sweep orphaned .zip.part files on disk that no longer have a DB row.
+// Sweep orphaned .zip.part files and stale .lock files on disk without a DB row.
 $storageDir = Config::storageDir();
 $cutoff = time() - ($ttlHours * 3600);
 $deletedOrphanFiles = 0;
+$deletedLockFiles = 0;
 
 foreach (glob($storageDir . '/*.zip.part') ?: [] as $partFile) {
     $mtime = filemtime($partFile);
@@ -63,15 +71,29 @@ foreach (glob($storageDir . '/*.zip.part') ?: [] as $partFile) {
     $existsStmt->execute([$uploadId]);
 
     if ($existsStmt->fetchColumn() === false) {
-        StorageManager::deleteUploadFiles($uploadId);
+        if (!$dryRun) {
+            StorageManager::deleteUploadFiles($uploadId);
+        }
         $deletedOrphanFiles++;
     }
 }
 
+foreach (glob($storageDir . '/locks/*.lock') ?: [] as $lockFile) {
+    $mtime = filemtime($lockFile);
+    if ($mtime !== false && $mtime < $cutoff) {
+        if (!$dryRun) {
+            @unlink($lockFile);
+        }
+        $deletedLockFiles++;
+    }
+}
+
 echo sprintf(
-    "[%s] Cleanup complete (TTL=%dh): removed %d stale uploads and %d orphan files.\n",
+    "[%s] Cleanup%s complete (TTL=%dh): stale_uploads=%d orphan_files=%d stale_locks=%d\n",
     date('c'),
+    $dryRun ? ' [DRY-RUN]' : '',
     $ttlHours,
     $deletedRecords,
-    $deletedOrphanFiles
+    $deletedOrphanFiles,
+    $deletedLockFiles
 );

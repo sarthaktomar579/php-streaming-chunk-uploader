@@ -88,9 +88,22 @@ final class UploadService
         return $current;
     }
 
-    public static function receiveChunk(string $uploadId, int $chunkIndex, ?float $simulateFailureRate = null): array
-    {
+    public static function receiveChunk(
+        string $uploadId,
+        int $chunkIndex,
+        ?float $simulateFailureRate = null,
+        ?string $expectedChunkSha256 = null
+    ): array {
         StorageManager::assertValidUploadId($uploadId);
+
+        if ($expectedChunkSha256 !== null && $expectedChunkSha256 !== '') {
+            $expectedChunkSha256 = strtolower(trim($expectedChunkSha256));
+            if (!preg_match('/^[a-f0-9]{64}$/', $expectedChunkSha256)) {
+                throw new HttpException(400, 'INVALID_CHUNK_CHECKSUM', 'X-Chunk-Sha256 must be a 64-char hex digest.', false);
+            }
+        } else {
+            $expectedChunkSha256 = null;
+        }
 
         if ($simulateFailureRate !== null && $simulateFailureRate > 0.0) {
             $clampedRate = min(1.0, max(0.0, $simulateFailureRate));
@@ -184,11 +197,13 @@ final class UploadService
             }
 
             $offset = $chunkIndex * $chunkSize;
-            $bytesWritten = self::streamInputToOffset(
+            $streamResult = self::streamInputToOffset(
                 StorageManager::getDataFilePath($uploadId),
                 $offset,
-                $expectedLength
+                $expectedLength,
+                $expectedChunkSha256
             );
+            $bytesWritten = $streamResult['bytesWritten'];
 
             $updateChunk = $pdo->prepare(
                 "INSERT INTO chunks (upload_id, chunk_index, status, size_bytes, received_at)
@@ -211,6 +226,8 @@ final class UploadService
             'uploadId' => $uploadId,
             'chunkIndex' => $chunkIndex,
             'bytesWritten' => $bytesWritten,
+            'chunkSha256' => $streamResult['sha256'],
+            'peakMemoryBytes' => memory_get_peak_usage(true),
             'status' => 'COMPLETED',
             'uploadStatus' => $finalizeResult['status'] ?? $finalUpload['status'],
             'upload' => $finalUpload,
@@ -327,10 +344,17 @@ final class UploadService
 
     /**
      * Stream raw php://input directly to exact byte offset in target file using
-     * c+b mode + fseek() + fwrite() without buffering the chunk or file in RAM.
+     * c+b mode + fseek() + fwrite() while computing an incremental SHA-256
+     * digest over each 64KB buffer without loading the chunk or file into RAM.
+     *
+     * @return array{bytesWritten: int, sha256: string}
      */
-    private static function streamInputToOffset(string $targetPath, int $offset, int $expectedLength): int
-    {
+    private static function streamInputToOffset(
+        string $targetPath,
+        int $offset,
+        int $expectedLength,
+        ?string $expectedSha256 = null
+    ): array {
         $in = fopen('php://input', 'rb');
         if ($in === false) {
             throw new HttpException(500, 'INPUT_STREAM_FAILED', 'Unable to open php://input stream.', true);
@@ -347,7 +371,9 @@ final class UploadService
                 throw new HttpException(500, 'FILE_SEEK_FAILED', 'Failed to seek to target byte offset.', true);
             }
 
+            $hashCtx = hash_init('sha256');
             $bytesWritten = 0;
+
             while ($bytesWritten < $expectedLength) {
                 $toRead = min(Config::STREAM_BUFFER_SIZE, $expectedLength - $bytesWritten);
                 $buffer = fread($in, $toRead);
@@ -359,6 +385,7 @@ final class UploadService
                     break;
                 }
 
+                hash_update($hashCtx, $buffer);
                 self::writeFully($out, $buffer);
                 $bytesWritten += strlen($buffer);
             }
@@ -378,11 +405,24 @@ final class UploadService
                 throw new HttpException(400, 'CHUNK_OVERFLOW', 'Incoming chunk stream exceeded expected chunk length.', false);
             }
 
+            $actualSha256 = hash_final($hashCtx);
+            if ($expectedSha256 !== null && !hash_equals($expectedSha256, $actualSha256)) {
+                throw new HttpException(
+                    422,
+                    'CHUNK_CHECKSUM_MISMATCH',
+                    'Chunk SHA-256 verification failed during streaming write; retry required.',
+                    true
+                );
+            }
+
             if (!fflush($out)) {
                 throw new HttpException(500, 'FILE_FLUSH_FAILED', 'Failed to flush chunk bytes to disk.', true);
             }
 
-            return $bytesWritten;
+            return [
+                'bytesWritten' => $bytesWritten,
+                'sha256' => $actualSha256,
+            ];
         } finally {
             fclose($in);
             fclose($out);
