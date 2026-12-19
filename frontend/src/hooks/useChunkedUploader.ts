@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ApiError,
   deleteUpload,
+  getHealth,
   getUploadStatus,
   handshakeUpload,
   listUploads,
@@ -11,16 +12,17 @@ import {
 import {
   ActivityLogEntry,
   ChunkState,
+  HealthStatus,
   PersistedUploadHint,
   UploadStatusResponse,
   UploadSummaryItem,
 } from '../types/upload';
-import { computeFileUploadId } from '../utils/fingerprint';
+import { computeBlobSha256, computeFileUploadId } from '../utils/fingerprint';
 
 export const CHUNK_SIZE = 5 * 1024 * 1024; // 5 MB
 export const MAX_CONCURRENCY = 3;
 export const MAX_RETRIES = 3;
-const STORAGE_KEY = 'vizexperts_active_upload';
+const STORAGE_KEY = 'zip_uploader_active_session';
 
 function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -80,6 +82,8 @@ export function useChunkedUploader() {
   const [restoredHint, setRestoredHint] = useState<PersistedUploadHint | null>(null);
   const [logs, setLogs] = useState<ActivityLogEntry[]>([]);
   const [fatalError, setFatalError] = useState<string | null>(null);
+  const [serverHealth, setServerHealth] = useState<HealthStatus | null>(null);
+  const [peakServerMemoryBytes, setPeakServerMemoryBytes] = useState<number | null>(null);
 
   const chunksRef = useRef<ChunkState[]>([]);
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -89,6 +93,7 @@ export function useChunkedUploader() {
   const reverseOrderRef = useRef(false);
   const speedSamplesRef = useRef<Array<{ t: number; bytes: number }>>([]);
   const pollTimerRef = useRef<number | null>(null);
+  const rafSyncRef = useRef<number | null>(null);
 
   simulateFlappingRef.current = simulateFlapping;
   reverseOrderRef.current = reverseOrder;
@@ -103,20 +108,44 @@ export function useChunkedUploader() {
     setLogs((prev) => [entry, ...prev].slice(0, 80));
   }, []);
 
-  const syncChunksState = useCallback(() => {
+  const syncChunksImmediate = useCallback(() => {
+    if (rafSyncRef.current !== null) {
+      window.cancelAnimationFrame(rafSyncRef.current);
+      rafSyncRef.current = null;
+    }
     setChunks([...chunksRef.current]);
+  }, []);
+
+  // Batch high-frequency XHR progress updates to one React render per animation frame.
+  const scheduleChunksSync = useCallback(() => {
+    if (rafSyncRef.current !== null) return;
+    rafSyncRef.current = window.requestAnimationFrame(() => {
+      rafSyncRef.current = null;
+      setChunks([...chunksRef.current]);
+    });
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (rafSyncRef.current !== null) {
+        window.cancelAnimationFrame(rafSyncRef.current);
+      }
+    };
   }, []);
 
   const refreshRecentUploads = useCallback(async () => {
     try {
-      const items = await listUploads(12);
+      const [items, health] = await Promise.all([listUploads(12), getHealth()]);
       setRecentUploads(items);
+      setServerHealth(health);
+      setPeakServerMemoryBytes((prev) =>
+        prev === null ? health.memoryUsageBytes : Math.max(prev, health.memoryUsageBytes)
+      );
     } catch {
-      // Backend might be restarting during Server Crash simulation; ignore silently
+      // Backend might be mid-restart during crash recovery test
     }
   }, []);
 
-  // Restore interrupted session after browser refresh
   useEffect(() => {
     void refreshRecentUploads();
 
@@ -146,12 +175,12 @@ export function useChunkedUploader() {
           if (status.status === 'COMPLETED') {
             localStorage.removeItem(STORAGE_KEY);
             setRestoredHint(null);
-            addLog('success', `Restored completed upload "${status.filename}" from server.`);
+            addLog('success', `Restored completed session "${status.filename}" from MySQL.`);
           } else {
             setRestoredHint(hint);
             addLog(
               'info',
-              `Page refresh recovery: "${status.filename}" has ${status.completedChunks.length}/${status.totalChunks} chunks saved in MySQL.`
+              `Recovered session "${status.filename}": ${status.completedChunks.length}/${status.totalChunks} chunks persisted.`
             );
           }
         } catch {
@@ -163,7 +192,6 @@ export function useChunkedUploader() {
     }
   }, [addLog, refreshRecentUploads]);
 
-  // Poll server if finalization is in PROCESSING state
   useEffect(() => {
     if (serverState?.status !== 'PROCESSING' || !uploadId) {
       if (pollTimerRef.current !== null) {
@@ -180,7 +208,7 @@ export function useChunkedUploader() {
           setServerState(updated);
           if (updated.status === 'COMPLETED') {
             localStorage.removeItem(STORAGE_KEY);
-            addLog('success', `Finalization complete! SHA-256: ${updated.finalHash?.slice(0, 16)}...`);
+            addLog('success', `Finalized. SHA-256: ${updated.finalHash?.slice(0, 16)}...`);
             void refreshRecentUploads();
           } else if (updated.status === 'FAILED') {
             addLog('error', `Finalization failed: ${updated.errorMessage ?? 'Unknown error'}`);
@@ -200,7 +228,6 @@ export function useChunkedUploader() {
     };
   }, [serverState?.status, uploadId, addLog, refreshRecentUploads]);
 
-  // Rolling throughput (MB/s) sampler
   useEffect(() => {
     if (!isUploading) {
       setSpeedBytesPerSec(0);
@@ -246,11 +273,11 @@ export function useChunkedUploader() {
       fileRef.current = file;
 
       try {
-        addLog('info', `Computing fingerprint for "${file.name}" (${file.size.toLocaleString()} bytes)...`);
+        addLog('info', `Fingerprinting "${file.name}" (${file.size.toLocaleString()} B)...`);
         const computedId = await computeFileUploadId(file);
         const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
 
-        addLog('info', `Performing handshake with backend (ID: ${computedId.slice(0, 12)}...)`);
+        addLog('info', `Handshake -> ${computedId.slice(0, 12)} (${totalChunks} chunks)`);
         const status = await handshakeUpload({
           uploadId: computedId,
           filename: file.name,
@@ -272,7 +299,7 @@ export function useChunkedUploader() {
           completedSet
         );
         chunksRef.current = initialChunks;
-        setChunks(initialChunks);
+        syncChunksImmediate();
 
         if (status.status !== 'COMPLETED') {
           const hint: PersistedUploadHint = {
@@ -289,12 +316,12 @@ export function useChunkedUploader() {
         if (status.completedChunks.length > 0 && status.status !== 'COMPLETED') {
           addLog(
             'success',
-            `Resumable session matched! ${status.completedChunks.length}/${status.totalChunks} chunks already on server.`
+            `Resuming existing session: ${status.completedChunks.length}/${status.totalChunks} chunks already committed.`
           );
         } else if (status.status === 'COMPLETED') {
-          addLog('success', `File already uploaded and verified (SHA-256: ${status.finalHash?.slice(0, 16)}...).`);
+          addLog('success', `Archive already verified on server (${status.finalHash?.slice(0, 16)}...).`);
         } else {
-          addLog('info', `Initialized ${status.totalChunks} chunks (${CHUNK_SIZE / (1024 * 1024)} MB each).`);
+          addLog('info', `Session ready (${status.totalChunks} × 5 MB slices).`);
         }
 
         void refreshRecentUploads();
@@ -306,7 +333,7 @@ export function useChunkedUploader() {
         setIsHandshaking(false);
       }
     },
-    [addLog, refreshRecentUploads]
+    [addLog, refreshRecentUploads, syncChunksImmediate]
   );
 
   const runWorkers = useCallback(
@@ -341,8 +368,8 @@ export function useChunkedUploader() {
           const start = chunkIndex * CHUNK_SIZE;
           const end = Math.min(start + CHUNK_SIZE, file.size);
           const blob = file.slice(start, end);
+          const chunkSha256 = await computeBlobSha256(blob);
 
-          let succeeded = false;
           for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
             if (controller.signal.aborted) {
               chunksRef.current[chunkIndex] = {
@@ -350,7 +377,7 @@ export function useChunkedUploader() {
                 status: 'PENDING',
                 loadedBytes: 0,
               };
-              syncChunksState();
+              syncChunksImmediate();
               return;
             }
 
@@ -361,13 +388,14 @@ export function useChunkedUploader() {
               loadedBytes: 0,
               lastError: undefined,
             };
-            syncChunksState();
+            syncChunksImmediate();
 
             try {
               const result = await uploadChunkBinary({
                 uploadId: currentUploadId,
                 chunkIndex,
                 blob,
+                chunkSha256,
                 simulateFailureRate: simulateFlappingRef.current ? 0.3 : 0,
                 signal: controller.signal,
                 onProgress: (loadedBytes) => {
@@ -376,10 +404,15 @@ export function useChunkedUploader() {
                       ...chunksRef.current[chunkIndex],
                       loadedBytes: Math.min(loadedBytes, blob.size),
                     };
-                    syncChunksState();
+                    scheduleChunksSync();
                   }
                 },
               });
+
+              if (typeof result.peakMemoryBytes === 'number' && Number.isFinite(result.peakMemoryBytes)) {
+                const peak = result.peakMemoryBytes;
+                setPeakServerMemoryBytes((prev) => (prev === null ? peak : Math.max(prev, peak)));
+              }
 
               chunksRef.current[chunkIndex] = {
                 ...chunksRef.current[chunkIndex],
@@ -387,7 +420,7 @@ export function useChunkedUploader() {
                 loadedBytes: blob.size,
                 lastError: undefined,
               };
-              syncChunksState();
+              syncChunksImmediate();
 
               if (result.upload) {
                 setServerState(result.upload);
@@ -395,12 +428,10 @@ export function useChunkedUploader() {
                   localStorage.removeItem(STORAGE_KEY);
                   addLog(
                     'success',
-                    `Upload completed & finalized! SHA-256: ${result.upload.finalHash?.slice(0, 16)}...`
+                    `Finalized on server. SHA-256: ${result.upload.finalHash?.slice(0, 16)}...`
                   );
                 }
               }
-
-              succeeded = true;
               break;
             } catch (err) {
               if (err instanceof DOMException && err.name === 'AbortError') {
@@ -409,7 +440,7 @@ export function useChunkedUploader() {
                   status: 'PENDING',
                   loadedBytes: 0,
                 };
-                syncChunksState();
+                syncChunksImmediate();
                 return;
               }
 
@@ -424,19 +455,22 @@ export function useChunkedUploader() {
                   loadedBytes: 0,
                   lastError: errMsg,
                 };
-                syncChunksState();
+                syncChunksImmediate();
                 addLog(
                   'error',
-                  `[Worker ${workerNum}] Chunk #${chunkIndex} failed permanently: ${errMsg}`
+                  `[w${workerNum}] chunk #${chunkIndex} permanent failure: ${errMsg}`
                 );
                 break;
               }
 
-              const backoffMs = 1000 * Math.pow(2, attempt) + Math.floor(Math.random() * 250);
+              const baseBackoff = 1000 * Math.pow(2, attempt) + Math.floor(Math.random() * 250);
+              const serverWait = isApiErr && err.retryAfterSec ? err.retryAfterSec * 1000 : 0;
+              const backoffMs = Math.max(baseBackoff, serverWait);
+
               setTotalRetries((n) => n + 1);
               addLog(
                 'warn',
-                `[Worker ${workerNum}] Chunk #${chunkIndex} transient failure (${errMsg}). Retry ${attempt + 1}/${MAX_RETRIES} in ${(backoffMs / 1000).toFixed(2)}s`
+                `[w${workerNum}] chunk #${chunkIndex} failed (${errMsg}); retry ${attempt + 1}/${MAX_RETRIES} in ${(backoffMs / 1000).toFixed(2)}s`
               );
 
               chunksRef.current[chunkIndex] = {
@@ -445,7 +479,7 @@ export function useChunkedUploader() {
                 loadedBytes: 0,
                 lastError: errMsg,
               };
-              syncChunksState();
+              syncChunksImmediate();
 
               try {
                 await sleepWithAbort(backoffMs, controller.signal);
@@ -453,10 +487,6 @@ export function useChunkedUploader() {
                 return;
               }
             }
-          }
-
-          if (!succeeded && controller.signal.aborted) {
-            return;
           }
         }
       };
@@ -473,12 +503,12 @@ export function useChunkedUploader() {
             localStorage.removeItem(STORAGE_KEY);
           }
         } catch {
-          // ignore if server is unreachable
+          // ignore if server is restarting
         }
         void refreshRecentUploads();
       }
     },
-    [addLog, refreshRecentUploads, syncChunksState]
+    [addLog, refreshRecentUploads, scheduleChunksSync, syncChunksImmediate]
   );
 
   const startOrResume = useCallback(async () => {
@@ -486,7 +516,6 @@ export function useChunkedUploader() {
     const currentUploadId = uploadIdRef.current;
     if (!file || !currentUploadId) return;
 
-    // Re-handshake before resuming so server restarts/crashes sync cleanly
     try {
       const latest = await handshakeUpload({
         uploadId: currentUploadId,
@@ -504,11 +533,11 @@ export function useChunkedUploader() {
         }
         return { ...c, status: 'PENDING', loadedBytes: 0, lastError: undefined };
       });
-      syncChunksState();
+      syncChunksImmediate();
 
       if (latest.status === 'COMPLETED') {
         localStorage.removeItem(STORAGE_KEY);
-        addLog('success', 'Server reports upload is already COMPLETED.');
+        addLog('success', 'Server confirmed upload is already COMPLETED.');
         return;
       }
 
@@ -517,7 +546,7 @@ export function useChunkedUploader() {
         .map((c) => c.index);
 
       if (pendingIndices.length === 0) {
-        addLog('info', 'All chunks present on server; triggering finalization check...');
+        addLog('info', 'All chunks already committed; checking finalization...');
         const res = await triggerFinalize(currentUploadId);
         setServerState(res.upload);
         return;
@@ -525,21 +554,21 @@ export function useChunkedUploader() {
 
       addLog(
         'info',
-        `Starting ${Math.min(MAX_CONCURRENCY, pendingIndices.length)} concurrent workers for ${pendingIndices.length} remaining chunks${reverseOrderRef.current ? ' (reverse order)' : ''}.`
+        `Dispatching ${Math.min(MAX_CONCURRENCY, pendingIndices.length)} workers for ${pendingIndices.length} pending chunks${reverseOrderRef.current ? ' [reverse]' : ''}.`
       );
       await runWorkers(pendingIndices);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to resume upload';
       setFatalError(msg);
-      addLog('error', `Resume failed: ${msg}`);
+      addLog('error', `Resume error: ${msg}`);
     }
-  }, [addLog, runWorkers, syncChunksState]);
+  }, [addLog, runWorkers, syncChunksImmediate]);
 
   const pause = useCallback(() => {
     abortControllerRef.current?.abort();
     setIsUploading(false);
     setIsPaused(true);
-    addLog('warn', 'Upload paused by user. Remaining chunks preserved on server.');
+    addLog('warn', 'Paused. Committed chunks remain persisted in MySQL.');
   }, [addLog]);
 
   const retryFailed = useCallback(async () => {
@@ -557,10 +586,10 @@ export function useChunkedUploader() {
         lastError: undefined,
       };
     });
-    syncChunksState();
-    addLog('info', `Retrying ${failedIndices.length} failed chunks...`);
+    syncChunksImmediate();
+    addLog('info', `Re-queueing ${failedIndices.length} failed chunks...`);
     await runWorkers(failedIndices);
-  }, [addLog, runWorkers, syncChunksState]);
+  }, [addLog, runWorkers, syncChunksImmediate]);
 
   const removeRecentUpload = useCallback(
     async (id: string) => {
@@ -622,6 +651,8 @@ export function useChunkedUploader() {
     restoredHint,
     logs,
     fatalError,
+    serverHealth,
+    peakServerMemoryBytes,
     selectFile,
     startOrResume,
     pause,

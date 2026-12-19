@@ -1,5 +1,6 @@
 import {
   ChunkUploadResult,
+  HealthStatus,
   UploadStatusResponse,
   UploadSummaryItem,
 } from '../types/upload';
@@ -10,13 +11,21 @@ export class ApiError extends Error {
   public readonly status: number;
   public readonly code: string;
   public readonly retryable: boolean;
+  public readonly retryAfterSec: number | null;
 
-  constructor(message: string, status: number, code: string, retryable: boolean) {
+  constructor(
+    message: string,
+    status: number,
+    code: string,
+    retryable: boolean,
+    retryAfterSec: number | null = null
+  ) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
     this.retryable = retryable;
+    this.retryAfterSec = retryAfterSec;
   }
 }
 
@@ -32,10 +41,23 @@ async function parseJsonResponse<T>(res: Response): Promise<T> {
     const message = typeof body.error === 'string' ? body.error : `HTTP ${res.status}`;
     const code = typeof body.code === 'string' ? body.code : `HTTP_${res.status}`;
     const retryable = typeof body.retryable === 'boolean' ? body.retryable : res.status >= 500;
-    throw new ApiError(message, res.status, code, retryable);
+    const retryAfterRaw = res.headers.get('Retry-After');
+    const retryAfterSec = retryAfterRaw ? Number(retryAfterRaw) : null;
+    throw new ApiError(
+      message,
+      res.status,
+      code,
+      retryable,
+      Number.isFinite(retryAfterSec) ? retryAfterSec : null
+    );
   }
 
   return body as T;
+}
+
+export async function getHealth(): Promise<HealthStatus> {
+  const res = await fetch(`${API_BASE}/api/health`);
+  return parseJsonResponse<HealthStatus>(res);
 }
 
 export async function handshakeUpload(params: {
@@ -84,11 +106,12 @@ export function uploadChunkBinary(params: {
   uploadId: string;
   chunkIndex: number;
   blob: Blob;
+  chunkSha256: string;
   simulateFailureRate: number;
   signal: AbortSignal;
   onProgress: (loadedBytes: number) => void;
 }): Promise<ChunkUploadResult> {
-  const { uploadId, chunkIndex, blob, simulateFailureRate, signal, onProgress } = params;
+  const { uploadId, chunkIndex, blob, chunkSha256, simulateFailureRate, signal, onProgress } = params;
 
   return new Promise<ChunkUploadResult>((resolve, reject) => {
     if (signal.aborted) {
@@ -100,6 +123,7 @@ export function uploadChunkBinary(params: {
     const url = `${API_BASE}/api/uploads/${uploadId}/chunks/${chunkIndex}`;
     xhr.open('PUT', url, true);
     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.setRequestHeader('X-Chunk-Sha256', chunkSha256);
     if (simulateFailureRate > 0) {
       xhr.setRequestHeader('X-Simulate-Failure-Rate', String(simulateFailureRate));
     }
@@ -135,14 +159,29 @@ export function uploadChunkBinary(params: {
       }
 
       if (xhr.status >= 200 && xhr.status < 300) {
-        resolve(parsed as unknown as ChunkUploadResult);
+        const result = parsed as unknown as ChunkUploadResult;
+        const headerPeak = xhr.getResponseHeader('X-PHP-Peak-Memory');
+        if (result.peakMemoryBytes === undefined && headerPeak) {
+          result.peakMemoryBytes = Number(headerPeak);
+        }
+        resolve(result);
         return;
       }
 
       const message = typeof parsed.error === 'string' ? parsed.error : `Chunk upload failed (HTTP ${xhr.status})`;
       const code = typeof parsed.code === 'string' ? parsed.code : `HTTP_${xhr.status}`;
       const retryable = typeof parsed.retryable === 'boolean' ? parsed.retryable : xhr.status >= 500 || xhr.status === 0;
-      reject(new ApiError(message, xhr.status, code, retryable));
+      const retryAfterRaw = xhr.getResponseHeader('Retry-After');
+      const retryAfterSec = retryAfterRaw ? Number(retryAfterRaw) : null;
+      reject(
+        new ApiError(
+          message,
+          xhr.status,
+          code,
+          retryable,
+          retryAfterSec !== null && Number.isFinite(retryAfterSec) ? retryAfterSec : null
+        )
+      );
     };
 
     xhr.send(blob);

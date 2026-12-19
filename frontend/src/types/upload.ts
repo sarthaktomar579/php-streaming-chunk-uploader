@@ -11,6 +11,16 @@ export interface ChunkState {
   lastError?: string;
 }
 
+export interface ZipEntryItem {
+  name: string;
+  isDir: boolean;
+  size: number;
+  compressedSize: number;
+  itemCount: number;
+}
+
+export type ZipEntryValue = string | ZipEntryItem;
+
 export interface UploadStatusResponse {
   uploadId: string;
   filename: string;
@@ -20,7 +30,7 @@ export interface UploadStatusResponse {
   status: UploadServerStatus;
   completedChunks: number[];
   finalHash: string | null;
-  zipEntries: string[] | null;
+  zipEntries: ZipEntryValue[] | null;
   totalZipEntries: number | null;
   errorMessage: string | null;
   createdAt?: string;
@@ -36,7 +46,7 @@ export interface UploadSummaryItem {
   completedCount: number;
   status: UploadServerStatus;
   finalHash: string | null;
-  zipEntries: string[] | null;
+  zipEntries: ZipEntryValue[] | null;
   totalZipEntries: number | null;
   errorMessage: string | null;
   createdAt: string;
@@ -47,9 +57,18 @@ export interface ChunkUploadResult {
   uploadId: string;
   chunkIndex: number;
   bytesWritten?: number;
+  chunkSha256?: string;
+  peakMemoryBytes?: number;
   status: 'COMPLETED' | 'ALREADY_COMPLETED';
   uploadStatus: UploadServerStatus;
   upload?: UploadStatusResponse;
+}
+
+export interface HealthStatus {
+  status: string;
+  phpVersion: string;
+  memoryUsageBytes: number;
+  memoryLimit: string;
 }
 
 export interface ActivityLogEntry {

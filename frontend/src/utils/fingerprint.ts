@@ -1,9 +1,6 @@
 /**
- * Compute a fast, deterministic 64-char SHA-256 upload ID for a File without
- * reading the entire 1GB+ file into browser memory.
- *
- * Uses filename, byte size, lastModified timestamp, plus the first and last
- * 64KB slices so collisions are avoided while execution takes <5ms.
+ * Compute a deterministic 64-char SHA-256 upload ID for a File without
+ * reading the entire archive into browser memory (head/tail 64KB + metadata).
  */
 export async function computeFileUploadId(file: File): Promise<string> {
   const sampleSize = 65536;
@@ -23,6 +20,20 @@ export async function computeFileUploadId(file: File): Promise<string> {
   combined.set(new Uint8Array(tailBuf), meta.byteLength + headBuf.byteLength);
 
   const digest = await crypto.subtle.digest('SHA-256', combined);
+  return toHex(digest);
+}
+
+/**
+ * Compute SHA-256 for a single 5MB slice before transmission so the PHP
+ * stream receiver can verify chunk integrity in-flight.
+ */
+export async function computeBlobSha256(blob: Blob): Promise<string> {
+  const buffer = await blob.arrayBuffer();
+  const digest = await crypto.subtle.digest('SHA-256', buffer);
+  return toHex(digest);
+}
+
+function toHex(digest: ArrayBuffer): string {
   return Array.from(new Uint8Array(digest))
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('');

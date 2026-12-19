@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { ChunkState } from '../types/upload';
 import { formatBytes } from '../utils/format';
 
@@ -10,11 +11,39 @@ interface ChunkGridProps {
 }
 
 const STATUS_CLASS: Record<ChunkState['status'], string> = {
-  PENDING: 'bg-slate-800 border-slate-700/80',
-  UPLOADING: 'bg-sky-500 border-sky-300 animate-pulse shadow-[0_0_8px_rgba(56,189,248,0.65)]',
-  SUCCESS: 'bg-emerald-500 border-emerald-400/70',
-  ERROR: 'bg-rose-500 border-rose-300',
+  PENDING: 'bg-zinc-800 border-zinc-700/80',
+  UPLOADING: 'bg-sky-500 border-sky-400',
+  SUCCESS: 'bg-emerald-600 border-emerald-500/80',
+  ERROR: 'bg-rose-600 border-rose-400',
 };
+
+const ChunkCell = memo(function ChunkCell({
+  index,
+  status,
+  attempts,
+  loadedBytes,
+  totalBytes,
+  lastError,
+}: ChunkState) {
+  const pct = totalBytes > 0 ? Math.round((loadedBytes / totalBytes) * 100) : 0;
+  const title = [
+    `Chunk #${index}`,
+    status,
+    status === 'UPLOADING' ? `${pct}%` : null,
+    formatBytes(totalBytes),
+    attempts > 0 ? `attempts=${attempts}` : null,
+    lastError ? `err=${lastError}` : null,
+  ]
+    .filter(Boolean)
+    .join(' | ');
+
+  return (
+    <div
+      title={title}
+      className={`h-3 w-full rounded-[2px] border transition-colors ${STATUS_CLASS[status]}`}
+    />
+  );
+});
 
 export function ChunkGrid({
   chunks,
@@ -26,66 +55,53 @@ export function ChunkGrid({
   if (chunks.length === 0) return null;
 
   return (
-    <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
-      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+    <section className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-4">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-200">
-            Chunk Status Grid ({chunks.length} chunks)
+          <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-200">
+            Chunk Map ({chunks.length} slices)
           </h2>
-          <p className="text-xs text-slate-400">
-            Real-time distributed state across 5 MB slices (hover any cell for chunk details)
+          <p className="text-xs text-zinc-500">
+            5 MB offsets tracked in MySQL; hover any cell for chunk telemetry
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3 text-xs">
-          <span className="inline-flex items-center gap-1.5 text-slate-300">
-            <span className="h-2.5 w-2.5 rounded-sm bg-slate-700 border border-slate-600" />
-            Pending: <strong>{pendingCount}</strong>
+        <div className="flex flex-wrap items-center gap-3 font-mono text-xs">
+          <span className="inline-flex items-center gap-1.5 text-zinc-400">
+            <span className="h-2.5 w-2.5 rounded-[2px] border border-zinc-700 bg-zinc-800" />
+            Pending {pendingCount}
           </span>
-          <span className="inline-flex items-center gap-1.5 text-sky-300">
-            <span className="h-2.5 w-2.5 rounded-sm bg-sky-500" />
-            Uploading: <strong>{uploadingCount}</strong>
+          <span className="inline-flex items-center gap-1.5 text-sky-400">
+            <span className="h-2.5 w-2.5 rounded-[2px] bg-sky-500" />
+            Uploading {uploadingCount}
           </span>
-          <span className="inline-flex items-center gap-1.5 text-emerald-300">
-            <span className="h-2.5 w-2.5 rounded-sm bg-emerald-500" />
-            Success: <strong>{completedCount}</strong>
+          <span className="inline-flex items-center gap-1.5 text-emerald-400">
+            <span className="h-2.5 w-2.5 rounded-[2px] bg-emerald-600" />
+            Success {completedCount}
           </span>
-          <span className="inline-flex items-center gap-1.5 text-rose-300">
-            <span className="h-2.5 w-2.5 rounded-sm bg-rose-500" />
-            Error: <strong>{errorCount}</strong>
+          <span className="inline-flex items-center gap-1.5 text-rose-400">
+            <span className="h-2.5 w-2.5 rounded-[2px] bg-rose-600" />
+            Error {errorCount}
           </span>
         </div>
       </div>
 
-      <div className="max-h-72 overflow-y-auto rounded-lg border border-slate-800/80 bg-slate-950/70 p-3">
+      <div className="max-h-72 overflow-y-auto rounded border border-zinc-800 bg-zinc-950 p-2.5">
         <div
           className="grid gap-1"
-          style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(14px, 1fr))' }}
+          style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(12px, 1fr))' }}
         >
-          {chunks.map((chunk) => {
-            const pct =
-              chunk.totalBytes > 0
-                ? Math.round((chunk.loadedBytes / chunk.totalBytes) * 100)
-                : 0;
-            const title = [
-              `Chunk #${chunk.index}`,
-              `Status: ${chunk.status}`,
-              chunk.status === 'UPLOADING' ? `Progress: ${pct}%` : null,
-              `Size: ${formatBytes(chunk.totalBytes)}`,
-              chunk.attempts > 0 ? `Attempts: ${chunk.attempts}` : null,
-              chunk.lastError ? `Error: ${chunk.lastError}` : null,
-            ]
-              .filter(Boolean)
-              .join(' | ');
-
-            return (
-              <div
-                key={chunk.index}
-                title={title}
-                className={`h-3.5 w-full rounded-[3px] border transition-colors ${STATUS_CLASS[chunk.status]}`}
-              />
-            );
-          })}
+          {chunks.map((chunk) => (
+            <ChunkCell
+              key={chunk.index}
+              index={chunk.index}
+              status={chunk.status}
+              attempts={chunk.attempts}
+              loadedBytes={chunk.status === 'UPLOADING' ? chunk.loadedBytes : 0}
+              totalBytes={chunk.totalBytes}
+              lastError={chunk.lastError}
+            />
+          ))}
         </div>
       </div>
     </section>

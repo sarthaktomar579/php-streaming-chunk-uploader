@@ -1,15 +1,11 @@
 import { ChangeEvent, DragEvent, useRef, useState } from 'react';
 import {
-  Activity,
   AlertTriangle,
   ArrowLeftRight,
-  Cpu,
   FileUp,
-  Gauge,
   Pause,
   Play,
   RotateCcw,
-  Timer,
   WifiOff,
 } from 'lucide-react';
 import { ChunkGrid } from './components/ChunkGrid';
@@ -41,6 +37,8 @@ export function App() {
     restoredHint,
     logs,
     fatalError,
+    serverHealth,
+    peakServerMemoryBytes,
     selectFile,
     startOrResume,
     pause,
@@ -72,23 +70,29 @@ export function App() {
   const canStart = Boolean(selectedFile) && !isHandshaking && !isUploading && !isCompleted && !isProcessing;
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100">
-      <div className="mx-auto max-w-6xl space-y-6 px-4 py-8 sm:px-6">
-        <header className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-800 pb-5">
+    <div className="min-h-screen bg-zinc-950 text-zinc-100">
+      <div className="mx-auto max-w-6xl space-y-5 px-4 py-6 sm:px-6">
+        <header className="flex flex-wrap items-end justify-between gap-4 border-b border-zinc-800 pb-4">
           <div>
-            <div className="inline-flex items-center gap-2 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-xs font-medium text-emerald-300">
-              VizExperts Assessment — Resilient Large ZIP Uploader
-            </div>
-            <h1 className="mt-2.5 text-2xl font-bold tracking-tight text-white">
-              Smart Chunked Upload & Streaming PHP Receiver
+            <h1 className="text-xl font-semibold tracking-tight text-zinc-100">
+              Chunked ZIP Upload Pipeline
             </h1>
-            <p className="mt-1 text-sm text-slate-400">
-              5 MB <code className="text-slate-300">Blob.slice()</code> chunks · Max {MAX_CONCURRENCY} concurrent workers · Exponential backoff · Streaming <code className="text-slate-300">fseek/fwrite</code> + MySQL <code className="text-slate-300">FOR UPDATE</code>
+            <p className="mt-1 font-mono text-xs text-zinc-400">
+              5 MB slices · pool={MAX_CONCURRENCY} · per-chunk SHA-256 · streaming fseek/fwrite · InnoDB FOR UPDATE
             </p>
+            {serverHealth && (
+              <p className="mt-1 font-mono text-[11px] text-zinc-500">
+                PHP {serverHealth.phpVersion} · Peak Worker RAM:{' '}
+                <span className="text-emerald-400">
+                  {formatBytes(peakServerMemoryBytes ?? serverHealth.memoryUsageBytes)}
+                </span>{' '}
+                / {serverHealth.memoryLimit} limit
+              </p>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-200 hover:border-slate-600">
+            <label className="inline-flex cursor-pointer items-center gap-2 rounded border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-300 hover:border-zinc-700">
               <input
                 type="checkbox"
                 checked={simulateFlapping}
@@ -96,10 +100,10 @@ export function App() {
                 className="accent-amber-500"
               />
               <WifiOff className="h-3.5 w-3.5 text-amber-400" />
-              <span>Simulate 30% Flapping</span>
+              <span>30% Flapping</span>
             </label>
 
-            <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-200 hover:border-slate-600">
+            <label className="inline-flex cursor-pointer items-center gap-2 rounded border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-300 hover:border-zinc-700">
               <input
                 type="checkbox"
                 checked={reverseOrder}
@@ -107,39 +111,38 @@ export function App() {
                 className="accent-sky-500"
               />
               <ArrowLeftRight className="h-3.5 w-3.5 text-sky-400" />
-              <span>Reverse Chunk Order</span>
+              <span>Reverse Order</span>
             </label>
           </div>
         </header>
 
         {restoredHint && !selectedFile && (
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-950/30 px-4 py-3 text-sm text-amber-200">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-800/70 bg-amber-950/25 px-4 py-3 text-xs text-amber-200">
             <div className="flex items-center gap-2.5">
-              <AlertTriangle className="h-5 w-5 shrink-0 text-amber-400" />
+              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
               <div>
-                <span className="font-semibold">Interrupted session restored from MySQL:</span>{' '}
+                <span className="font-semibold">Session restored from MySQL:</span>{' '}
                 <code className="text-amber-100">{restoredHint.filename}</code> ({metrics.completedCount}/
-                {restoredHint.totalChunks} chunks uploaded). Re-select the same file to resume right where you left off.
+                {restoredHint.totalChunks} chunks committed). Re-select the local file to resume.
               </div>
             </div>
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              className="rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400"
+              className="rounded bg-amber-500 px-3 py-1.5 font-semibold text-zinc-950 hover:bg-amber-400"
             >
-              Re-select File to Resume
+              Select File
             </button>
           </div>
         )}
 
         {fatalError && (
-          <div className="rounded-xl border border-rose-500/40 bg-rose-950/30 px-4 py-3 text-sm text-rose-200">
+          <div className="rounded-lg border border-rose-800 bg-rose-950/30 px-4 py-3 text-xs text-rose-200">
             <strong>Error:</strong> {fatalError}
           </div>
         )}
 
-        {/* File Dropzone + Controls */}
-        <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
+        <section className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-4">
           <input
             ref={fileInputRef}
             type="file"
@@ -156,37 +159,35 @@ export function App() {
             onDragLeave={() => setIsDragging(false)}
             onDrop={handleDrop}
             onClick={() => fileInputRef.current?.click()}
-            className={`cursor-pointer rounded-xl border-2 border-dashed p-6 text-center transition-colors ${
+            className={`cursor-pointer rounded-lg border border-dashed p-5 text-center transition-colors ${
               isDragging
-                ? 'border-sky-400 bg-sky-950/20'
-                : 'border-slate-700 bg-slate-950/50 hover:border-slate-500'
+                ? 'border-sky-500 bg-sky-950/20'
+                : 'border-zinc-700 bg-zinc-950 hover:border-zinc-500'
             }`}
           >
-            <FileUp className="mx-auto h-8 w-8 text-sky-400" />
-            <p className="mt-2 text-sm font-medium text-slate-100">
+            <FileUp className="mx-auto h-6 w-6 text-zinc-400" />
+            <p className="mt-2 text-sm font-medium text-zinc-100">
               {selectedFile
-                ? `Selected: ${selectedFile.name} (${formatBytes(selectedFile.size)})`
+                ? `${selectedFile.name} (${formatBytes(selectedFile.size)})`
                 : serverState
-                ? `Restored view: ${serverState.filename} (${formatBytes(serverState.totalSize)})`
-                : 'Drop a large ZIP file (>1GB) here, or click to browse'}
+                ? `Restored: ${serverState.filename} (${formatBytes(serverState.totalSize)})`
+                : 'Drop a .zip archive (>1 GB) here or click to select'}
             </p>
-            <p className="mt-1 text-xs text-slate-400">
-              {uploadId
-                ? `Upload ID: ${uploadId}`
-                : 'Deterministic fingerprint handshake ensures instant resume across page refreshes or server restarts'}
+            <p className="mt-1 font-mono text-[11px] text-zinc-500">
+              {uploadId ? `upload_id=${uploadId}` : 'Deterministic head/tail SHA-256 handshake'}
             </p>
           </div>
 
-          <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-2.5">
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2">
               {!isUploading ? (
                 <button
                   type="button"
                   disabled={!canStart}
                   onClick={() => void startOrResume()}
-                  className="inline-flex items-center gap-2 rounded-lg bg-sky-500 px-4 py-2 text-sm font-semibold text-slate-950 hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-40"
+                  className="inline-flex items-center gap-1.5 rounded bg-sky-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-40"
                 >
-                  <Play className="h-4 w-4" />
+                  <Play className="h-3.5 w-3.5" />
                   {isHandshaking
                     ? 'Handshaking...'
                     : isPaused || metrics.completedCount > 0
@@ -197,10 +198,10 @@ export function App() {
                 <button
                   type="button"
                   onClick={pause}
-                  className="inline-flex items-center gap-2 rounded-lg bg-amber-500 px-4 py-2 text-sm font-semibold text-slate-950 hover:bg-amber-400"
+                  className="inline-flex items-center gap-1.5 rounded bg-amber-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-amber-500"
                 >
-                  <Pause className="h-4 w-4" />
-                  Pause Upload
+                  <Pause className="h-3.5 w-3.5" />
+                  Pause
                 </button>
               )}
 
@@ -208,26 +209,26 @@ export function App() {
                 <button
                   type="button"
                   onClick={() => void retryFailed()}
-                  className="inline-flex items-center gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2 text-sm font-medium text-rose-200 hover:bg-rose-500/20"
+                  className="inline-flex items-center gap-1.5 rounded border border-rose-800 bg-rose-950/40 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-900/40"
                 >
-                  <RotateCcw className="h-4 w-4" />
+                  <RotateCcw className="h-3.5 w-3.5" />
                   Retry Failed ({metrics.errorCount})
                 </button>
               )}
             </div>
 
             {serverState && (
-              <div className="flex items-center gap-2 text-xs">
-                <span className="text-slate-400">Server Status:</span>
+              <div className="flex items-center gap-2 font-mono text-xs">
+                <span className="text-zinc-500">state=</span>
                 <span
-                  className={`rounded-full border px-2.5 py-0.5 font-semibold ${
+                  className={`rounded border px-2 py-0.5 font-semibold ${
                     isCompleted
-                      ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                      ? 'border-emerald-800 bg-emerald-950/60 text-emerald-300'
                       : isProcessing
-                      ? 'border-amber-500/40 bg-amber-500/10 text-amber-300 animate-pulse'
+                      ? 'border-amber-800 bg-amber-950/60 text-amber-300'
                       : isFailed
-                      ? 'border-rose-500/40 bg-rose-500/10 text-rose-300'
-                      : 'border-sky-500/40 bg-sky-500/10 text-sky-300'
+                      ? 'border-rose-800 bg-rose-950/60 text-rose-300'
+                      : 'border-sky-800 bg-sky-950/60 text-sky-300'
                   }`}
                 >
                   {serverState.status}
@@ -237,76 +238,61 @@ export function App() {
           </div>
         </section>
 
-        {/* Global Progress Bar & Live Metrics */}
         {chunks.length > 0 && (
-          <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-5 space-y-4">
+          <section className="space-y-3 rounded-lg border border-zinc-800 bg-zinc-900/60 p-4">
             <div>
-              <div className="mb-2 flex items-center justify-between text-sm">
-                <span className="font-medium text-slate-200">
-                  Global Progress ({formatBytes(metrics.uploadedBytes)} / {formatBytes(metrics.totalBytes)})
+              <div className="mb-1.5 flex items-center justify-between font-mono text-xs">
+                <span className="text-zinc-300">
+                  {formatBytes(metrics.uploadedBytes)} / {formatBytes(metrics.totalBytes)}
                 </span>
-                <span className="font-mono font-semibold text-sky-300">
-                  {metrics.percent.toFixed(1)}%
-                </span>
+                <span className="font-semibold text-zinc-100">{metrics.percent.toFixed(1)}%</span>
               </div>
-              <div className="h-3.5 w-full overflow-hidden rounded-full bg-slate-800">
+              <div className="h-2.5 w-full overflow-hidden rounded bg-zinc-800">
                 <div
-                  className={`h-full transition-all duration-300 ${
+                  className={`h-full transition-all duration-200 ${
                     isCompleted
                       ? 'bg-emerald-500'
                       : isFailed
                       ? 'bg-rose-500'
-                      : 'bg-gradient-to-r from-sky-500 to-cyan-400'
+                      : 'bg-sky-500'
                   }`}
                   style={{ width: `${metrics.percent}%` }}
                 />
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-              <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3">
-                <div className="flex items-center gap-1.5 text-xs text-slate-400">
-                  <Gauge className="h-3.5 w-3.5 text-sky-400" />
-                  Live Speed
-                </div>
-                <div className="mt-1 font-mono text-lg font-semibold text-white">
+            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+              <div className="rounded border border-zinc-800 bg-zinc-950 px-3 py-2">
+                <div className="text-[11px] uppercase text-zinc-500">Throughput</div>
+                <div className="mt-0.5 font-mono text-base font-semibold text-zinc-100">
                   {formatSpeedMBps(speedBytesPerSec)}
                 </div>
               </div>
 
-              <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3">
-                <div className="flex items-center gap-1.5 text-xs text-slate-400">
-                  <Timer className="h-3.5 w-3.5 text-emerald-400" />
-                  Estimated Time (ETA)
-                </div>
-                <div className="mt-1 font-mono text-lg font-semibold text-white">
+              <div className="rounded border border-zinc-800 bg-zinc-950 px-3 py-2">
+                <div className="text-[11px] uppercase text-zinc-500">ETA</div>
+                <div className="mt-0.5 font-mono text-base font-semibold text-zinc-100">
                   {isCompleted ? '00:00' : formatEta(metrics.etaSeconds)}
                 </div>
               </div>
 
-              <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3">
-                <div className="flex items-center gap-1.5 text-xs text-slate-400">
-                  <Cpu className="h-3.5 w-3.5 text-cyan-400" />
-                  Active Workers
-                </div>
-                <div className="mt-1 font-mono text-lg font-semibold text-white">
+              <div className="rounded border border-zinc-800 bg-zinc-950 px-3 py-2">
+                <div className="text-[11px] uppercase text-zinc-500">Workers</div>
+                <div className="mt-0.5 font-mono text-base font-semibold text-zinc-100">
                   {metrics.uploadingCount} / {MAX_CONCURRENCY}
                 </div>
               </div>
 
-              <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3">
-                <div className="flex items-center gap-1.5 text-xs text-slate-400">
-                  <RotateCcw className="h-3.5 w-3.5 text-amber-400" />
-                  Backoff Retries
-                </div>
-                <div className="mt-1 font-mono text-lg font-semibold text-white">
+              <div className="rounded border border-zinc-800 bg-zinc-950 px-3 py-2">
+                <div className="text-[11px] uppercase text-zinc-500">Retries</div>
+                <div className="mt-0.5 font-mono text-base font-semibold text-zinc-100">
                   {totalRetries}
                 </div>
               </div>
             </div>
 
             {isFailed && serverState?.errorMessage && (
-              <div className="rounded-lg border border-rose-500/40 bg-rose-950/30 px-3.5 py-2 text-xs text-rose-200">
+              <div className="rounded border border-rose-800 bg-rose-950/30 px-3 py-2 text-xs text-rose-200">
                 <strong>Finalization Error:</strong> {serverState.errorMessage}
               </div>
             )}
@@ -323,7 +309,7 @@ export function App() {
           errorCount={metrics.errorCount}
         />
 
-        <div className="grid gap-6 lg:grid-cols-2">
+        <div className="grid gap-5 lg:grid-cols-2">
           <RecentUploadsPanel
             uploads={recentUploads}
             activeUploadId={uploadId}
@@ -331,20 +317,17 @@ export function App() {
             onDelete={(id) => void removeRecentUpload(id)}
           />
 
-          <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
-            <div className="mb-3 flex items-center gap-2">
-              <Activity className="h-4 w-4 text-emerald-400" />
-              <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-200">
-                Event & Retry Log
-              </h2>
-            </div>
+          <section className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-4">
+            <h2 className="mb-3 text-xs font-semibold uppercase tracking-wider text-zinc-200">
+              Worker & Retry Log
+            </h2>
 
             {logs.length === 0 ? (
-              <p className="text-xs text-slate-400">
-                Select a ZIP file to observe handshake, concurrent uploads, retries, and finalization events.
+              <p className="text-xs text-zinc-500">
+                Waiting for file selection.
               </p>
             ) : (
-              <div className="max-h-64 space-y-1.5 overflow-y-auto font-mono text-[11px]">
+              <div className="max-h-64 space-y-1 overflow-y-auto font-mono text-[11px]">
                 {logs.map((log) => {
                   const color =
                     log.level === 'error'
@@ -353,10 +336,10 @@ export function App() {
                       ? 'text-amber-300'
                       : log.level === 'success'
                       ? 'text-emerald-300'
-                      : 'text-slate-300';
+                      : 'text-zinc-300';
                   return (
-                    <div key={log.id} className="flex gap-2 rounded bg-slate-950/60 px-2.5 py-1.5">
-                      <span className="shrink-0 text-slate-500">[{log.timestamp}]</span>
+                    <div key={log.id} className="flex gap-2 rounded bg-zinc-950 px-2.5 py-1">
+                      <span className="shrink-0 text-zinc-600">{log.timestamp}</span>
                       <span className={color}>{log.message}</span>
                     </div>
                   );
